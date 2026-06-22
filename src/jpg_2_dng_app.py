@@ -1,5 +1,6 @@
 import os
 import sys
+import subprocess
 from PIL import Image
 import numpy as np
 import tifffile
@@ -12,8 +13,7 @@ from PySide6.QtWidgets import (
 
 # --- 1. バックグラウンドで変換処理を行うスレッド ---
 class ConversionWorker(QThread):
-    # 進捗と完了をGUIに通知するためのカスタムシグナル
-    progress_signal = Signal(int, str)  # (現在のインデックス, ファイル名)
+    progress_signal = Signal(int, str)  # (現在のインデックス, 表示用メッセージ)
     finished_signal = Signal(int, int) # (成功数, 失敗数)
 
     def __init__(self, file_paths, output_dir):
@@ -31,7 +31,6 @@ class ConversionWorker(QThread):
                 continue
 
             try:
-                # 画面の進捗表示を更新
                 base_name = os.path.basename(file_path)
                 self.progress_signal.emit(i, f"処理中: {base_name}")
 
@@ -39,12 +38,11 @@ class ConversionWorker(QThread):
                 file_id, _ = os.path.splitext(base_name)
                 dng_path = os.path.join(self.output_dir, f"{file_id}.dng")
 
-                # --- 変換ロジック ---
+                # --- 1. 画像データの読み込みとDNGの書き出し ---
                 with Image.open(file_path) as img:
-                    img_array = np.array(img.convert('RGB')) # 念のためRGBに統一
+                    img_array = np.array(img.convert('RGB'))
 
                 with tifffile.TiffWriter(dng_path, imagej=False) as tiff:
-                    # DNG最低限の必須メタデータタグ
                     extratags = [
                         (50706, 'B', 4, [1, 4, 0, 0], False),         # DNGVersion
                         (50708, 's', len("LinearDNG"), "LinearDNG", True) # UniqueCameraModel
@@ -56,14 +54,32 @@ class ConversionWorker(QThread):
                         extratags=extratags,
                         metadata=None
                     )
-                # ------------------
-                success_count += 1
+
+                # --- 2. ExifToolを使って元のJPEGからEXIFを完全コピー ---
+                # -tagsFromFile : コピー元のファイルを指定
+                # -overwrite_original : 元ファイルを上書き（ExifToolが作る _original のバックアップを作らない）
+                cmd = [
+                    "exiftool",
+                    "-tagsFromFile", file_path,
+                    "-all:all",
+                    "-overwrite_original",
+                    dng_path
+                ]
+                
+                # ExifToolの実行
+                result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                
+                if result.returncode == 0:
+                    success_count += 1
+                else:
+                    print(f"ExifToolエラー ({base_name}): {result.stderr}")
+                    fail_count += 1
 
             except Exception as e:
                 print(f"変換エラー ({base_name}): {e}")
                 fail_count += 1
 
-        # 全処理終了を通知
+        # メインスレッドへ終了を通知
         self.finished_signal.emit(success_count, fail_count)
 
 
@@ -71,22 +87,18 @@ class ConversionWorker(QThread):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("JPEG to Linear DNG Converter")
+        self.setWindowTitle("JPEG to Linear DNG Converter (ExifTool確定版)")
         self.resize(600, 450)
         self.file_list = []
 
-        # ドラッグ＆ドロップを有効化
         self.setAcceptDrops(True)
-
         self.init_ui()
 
     def init_ui(self):
-        # メインレイアウト
         central_widget = QWidget()
         self.setCentralWidget(central_widget)
         layout = QVBoxLayout(central_widget)
 
-        # ドロップエリアを兼ねた案内ラベル
         self.drop_label = QLabel("ここにJPEGファイルをドラッグ＆ドロップ\nまたは「ファイルを追加」ボタンを押してください")
         self.drop_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.drop_label.setStyleSheet("""
@@ -101,21 +113,17 @@ class MainWindow(QMainWindow):
         """)
         layout.addWidget(self.drop_label, stretch=1)
 
-        # 選択されたファイルの一覧表示
         self.list_widget = QListWidget()
         layout.addWidget(self.list_widget, stretch=2)
 
-        # 進捗バー
         self.progress_bar = QProgressBar()
         self.progress_bar.setValue(0)
         self.progress_bar.setVisible(False)
         layout.addWidget(self.progress_bar)
 
-        # ステータス表示ラベル
         self.status_label = QLabel("準備完了")
         layout.addWidget(self.status_label)
 
-        # ボタン配置用レイアウト
         btn_layout = QHBoxLayout()
         
         self.btn_add = QPushButton("ファイルを追加")
@@ -133,7 +141,6 @@ class MainWindow(QMainWindow):
 
         layout.addLayout(btn_layout)
 
-    # --- ドラッグ＆ドロップのイベント制御 ---
     def dragEnterEvent(self, event):
         if event.mimeData().hasUrls():
             event.acceptProposedAction()
@@ -147,7 +154,6 @@ class MainWindow(QMainWindow):
                     self.list_widget.addItem(os.path.basename(file_path))
         self.update_status()
 
-    # --- ボタンのアクション ---
     def open_file_dialog(self):
         files, _ = QFileDialog.getOpenFileNames(
             self, "JPEGファイルを選択", "", "JPEG Images (*.jpg *.jpeg)"
@@ -169,27 +175,23 @@ class MainWindow(QMainWindow):
 
     def start_conversion(self):
         if not self.file_list:
-            QMessageBox.warning(self.parent(), "警告", "変換するファイルが選択されていません。")
+            QMessageBox.warning(self, "警告", "変換するファイルが選択されていません。")
             return
 
-        # 出力先フォルダの選択
         output_dir = QFileDialog.getExistingDirectory(self, "DNGファイルの保存先フォルダを選択")
         if not output_dir:
             return
 
-        # UIの状態を「処理中」に変更
         self.toggle_ui_enabled(False)
         self.progress_bar.setMaximum(len(self.file_list))
         self.progress_bar.setValue(0)
         self.progress_bar.setVisible(True)
 
-        # 別スレッドで変換タスクを起動
         self.worker = ConversionWorker(self.file_list, output_dir)
         self.worker.progress_signal.connect(self.on_progress)
         self.worker.finished_signal.connect(self.on_finished)
         self.worker.start()
 
-    # --- スレッドからの通知を受け取るスロット ---
     @Slot(int, str)
     def on_progress(self, index, message):
         self.progress_bar.setValue(index + 1)
